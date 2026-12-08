@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 
 import napari
 import numpy as np
@@ -23,8 +22,6 @@ from .workers import ViewportQueryRunner
 
 logger = logging.getLogger(__name__)
 
-# How far from a cell's edge a click may land and still select it.
-CELL_PICK_MAX_DISTANCE_UM = 15.0
 # Mouse travel (canvas pixels) beyond which a press-release is a pan, not a click.
 CLICK_MAX_MOVE_PX = 4.0
 
@@ -70,21 +67,22 @@ class MerfishViewerXPApp:
         if indexed.has_cell_boundaries():
             # Cell ids are only stable while the masks are unchanged.
             mask_hash = indexed.manifest.fingerprint.mask_inventory_hash
-            if self.state.cell_boundary_colors and self.state.cell_boundary_colors_source != mask_hash:
-                logger.info(
-                    "Dropping %d saved cell boundary colors: segmentation masks changed since they were chosen",
-                    len(self.state.cell_boundary_colors),
-                )
+            saved = len(self.state.cell_boundary_colors) + len(self.state.cell_face_colors)
+            if saved and self.state.cell_boundary_colors_source != mask_hash:
+                logger.info("Dropping %d saved per-cell colors: segmentation masks changed since they were chosen", saved)
                 self.state.cell_boundary_colors = {}
+                self.state.cell_face_colors = {}
             self.state.cell_boundary_colors_source = mask_hash
 
         self.image_layers: dict[str, napari.layers.Image] = {}
+        self.cell_face_layer: napari.layers.Image | None = None
         self.cell_boundary_layer: napari.layers.Image | None = None
         self._view = layer_builders.DisplayView(
             z_mode=self.state.z_mode,
             z_index=self.state.z_index,
             z_range=tuple(self.state.z_range),
             cell_colors=layer_builders.cell_color_table(self.state.cell_boundary_colors),
+            face_colors=layer_builders.cell_color_table(self.state.cell_face_colors),
         )
         self._cell_coloring_mode = False
         self.transcript_layers: dict[str, napari.layers.Points] = {}
@@ -93,7 +91,7 @@ class MerfishViewerXPApp:
         self._last_hover_gene: str | None = None
 
         self._build_image_layers()
-        self._build_cell_boundary_layer()
+        self._build_cell_layers()
         self._build_fov_layers()
         self._build_transcript_layers()
 
@@ -114,6 +112,9 @@ class MerfishViewerXPApp:
             cache_status="valid",
             channels=indexed.channels(),
             z_count=self._z_count(),
+            initial_channel_visibility={c: self.state.image_visibility.get(c, True) for c in indexed.channels()},
+            initial_channel_opacity={c: self.state.image_opacity.get(c, 1.0) for c in indexed.channels()},
+            initial_channel_colors={c: self._channel_color(c) for c in indexed.channels()},
             genes_by_codebook=self._genes_by_codebook,
             initial_active_gene_ids_by_codebook={
                 cb: set(ids) for cb, ids in self.state.active_gene_ids_by_codebook.items()
@@ -144,15 +145,27 @@ class MerfishViewerXPApp:
 
     def _build_image_layers(self) -> None:
         for channel_id in self.indexed.channels():
-            kwargs = layer_builders.image_layer_kwargs(self.indexed, channel_id, self._view)
+            kwargs = layer_builders.image_layer_kwargs(
+                self.indexed, channel_id, self._view, color=self._channel_color(channel_id)
+            )
             kwargs["visible"] = self.state.image_visibility.get(channel_id, True)
             kwargs["opacity"] = self.state.image_opacity.get(channel_id, 1.0)
             layer = self.viewer.add_image(**kwargs)
             self.image_layers[channel_id] = layer
 
-    def _build_cell_boundary_layer(self) -> None:
+    def _channel_color(self, channel_id: str) -> str:
+        """The channel's chosen color, or its default (white nucleus, cyan membrane)."""
+        return self.state.image_colors.get(channel_id) or layer_builders.default_channel_color(channel_id)
+
+    def _build_cell_layers(self) -> None:
+        """Cell faces, then cell boundaries on top of them."""
         if not self.indexed.has_cell_boundaries():
             return
+        kwargs = layer_builders.cell_face_layer_kwargs(self.indexed, self._view, default_color=self._face_default_color())
+        kwargs["visible"] = self._faces_should_show()
+        kwargs["opacity"] = self.state.cell_face_opacity
+        self.cell_face_layer = self.viewer.add_image(**kwargs)
+
         kwargs = layer_builders.cell_boundary_layer_kwargs(
             self.indexed, self._view, default_color=self.state.cell_boundary_default_color
         )
@@ -160,16 +173,34 @@ class MerfishViewerXPApp:
         kwargs["opacity"] = self.state.cell_boundary_opacity
         self.cell_boundary_layer = self.viewer.add_image(**kwargs)
 
+    def _face_default_color(self) -> str | None:
+        return self.state.cell_face_default_color if self.state.cell_face_fill_all else None
+
+    def _faces_should_show(self) -> bool:
+        # Skip reading label tiles entirely while there is no face to draw.
+        return self.state.show_cell_boundaries and (self.state.cell_face_fill_all or bool(self.state.cell_face_colors))
+
+    def _colored_cell_count(self) -> int:
+        return len(self.state.cell_boundary_colors.keys() | self.state.cell_face_colors.keys())
+
     def _cell_boundary_control_options(self) -> dict:
         return {
             "initial_visible": self.state.show_cell_boundaries,
             "initial_opacity": self.state.cell_boundary_opacity,
             "initial_default_color": self.state.cell_boundary_default_color,
+            "initial_face_fill_all": self.state.cell_face_fill_all,
+            "initial_face_color": self.state.cell_face_default_color,
+            "initial_face_opacity": self.state.cell_face_opacity,
+            "initial_click_target": self.state.cell_click_target,
             "initial_highlight_color": self.state.cell_highlight_color,
-            "initial_colored_cell_count": len(self.state.cell_boundary_colors),
+            "initial_colored_cell_count": self._colored_cell_count(),
             "on_visible_changed": self._on_cell_boundaries_visible_changed,
             "on_opacity_changed": self._on_cell_boundary_opacity_changed,
             "on_default_color_changed": self._on_cell_boundary_default_color_changed,
+            "on_face_fill_all_changed": self._on_cell_face_fill_all_changed,
+            "on_face_color_changed": self._on_cell_face_color_changed,
+            "on_face_opacity_changed": self._on_cell_face_opacity_changed,
+            "on_click_target_changed": self._on_cell_click_target_changed,
             "on_highlight_color_changed": self._on_cell_highlight_color_changed,
             "on_coloring_mode_changed": self._on_cell_coloring_mode_changed,
             "on_clear_cell_colors": self._on_clear_cell_colors,
@@ -340,6 +371,7 @@ class MerfishViewerXPApp:
             "on_diagnostics": self._on_diagnostics,
             "on_image_visible_changed": self._on_image_visible_changed,
             "on_image_opacity_changed": self._on_image_opacity_changed,
+            "on_image_color_changed": self._on_image_color_changed,
             "on_image_contrast_changed": self._on_image_contrast_changed,
             "on_z_mode_changed": self._on_z_mode_changed,
             "on_z_index_changed": self._on_z_index_changed,
@@ -374,6 +406,11 @@ class MerfishViewerXPApp:
         self.state.image_opacity[channel_id] = opacity
         self.image_layers[channel_id].opacity = opacity
 
+    def _on_image_color_changed(self, channel_id: str, color_hex: str) -> None:
+        self.state.image_colors[channel_id] = color_hex
+        self.image_layers[channel_id].colormap = layer_builders.channel_colormap(color_hex)
+        self.state.save(self.indexed.cache.settings_path)
+
     def _on_image_contrast_changed(self, channel_id: str, lo: float, hi: float) -> None:
         if hi <= lo:
             return
@@ -386,10 +423,9 @@ class MerfishViewerXPApp:
         self._view.z_mode = self.state.z_mode
         self._view.z_index = self.state.z_index
         self._view.z_range = tuple(self.state.z_range)
-        for layer in self.image_layers.values():
-            layer.refresh()
-        if self.cell_boundary_layer is not None:
-            self.cell_boundary_layer.refresh()
+        for layer in (*self.image_layers.values(), self.cell_face_layer, self.cell_boundary_layer):
+            if layer is not None:
+                layer.refresh()
 
     def _on_z_mode_changed(self, mode: str) -> None:
         self.state.z_mode = mode
@@ -485,6 +521,7 @@ class MerfishViewerXPApp:
             return
         self.state.show_cell_boundaries = visible
         self.cell_boundary_layer.visible = visible
+        self.cell_face_layer.visible = self._faces_should_show()
         self.state.save(self.indexed.cache.settings_path)
 
     def _on_cell_boundary_opacity_changed(self, opacity: float) -> None:
@@ -497,9 +534,24 @@ class MerfishViewerXPApp:
         self.state.cell_boundary_default_color = color_hex
         self.state.save(self.indexed.cache.settings_path)
         if self.cell_boundary_layer is not None:
-            self.cell_boundary_layer.colormap = layer_builders.cell_boundary_colormap(
-                color_hex, self._view.cell_colors.palette
-            )
+            self.cell_boundary_layer.colormap = layer_builders.cell_colormap(color_hex, self._view.cell_colors.palette)
+
+    def _on_cell_face_fill_all_changed(self, fill_all: bool) -> None:
+        self.state.cell_face_fill_all = fill_all
+        self._apply_cell_colors()
+
+    def _on_cell_face_color_changed(self, color_hex: str) -> None:
+        self.state.cell_face_default_color = color_hex
+        self._apply_cell_colors()
+
+    def _on_cell_face_opacity_changed(self, opacity: float) -> None:
+        self.state.cell_face_opacity = opacity
+        if self.cell_face_layer is not None:
+            self.cell_face_layer.opacity = opacity
+
+    def _on_cell_click_target_changed(self, target: str) -> None:
+        self.state.cell_click_target = target
+        self.state.save(self.indexed.cache.settings_path)
 
     def _on_cell_highlight_color_changed(self, color_hex: str) -> None:
         self.state.cell_highlight_color = color_hex
@@ -509,33 +561,36 @@ class MerfishViewerXPApp:
         self._cell_coloring_mode = enabled
         controls = self.dock_widget.image_panel.cell_boundary_controls
         if enabled and controls is not None and not controls.visible_checkbox.isChecked():
-            controls.visible_checkbox.setChecked(True)  # recoloring hidden boundaries would show nothing
-        self.viewer.status = (
-            "Click a cell to give its boundary the highlight color (click again to restore)" if enabled else ""
-        )
+            controls.visible_checkbox.setChecked(True)  # recoloring a hidden segmentation would show nothing
+        self.viewer.status = "Click a cell to give it the highlight color (click again to restore)" if enabled else ""
 
     def _on_clear_cell_colors(self) -> None:
         self.state.cell_boundary_colors = {}
+        self.state.cell_face_colors = {}
         self._apply_cell_colors()
 
     def _apply_cell_colors(self) -> None:
-        """Push `state.cell_boundary_colors` to the layer, the panel count, and settings.json."""
-        table = layer_builders.cell_color_table(self.state.cell_boundary_colors)
-        self._view.cell_colors = table
+        """Push the per-cell and face color settings to the layers, the panel count, and settings.json."""
+        self._view.cell_colors = layer_builders.cell_color_table(self.state.cell_boundary_colors)
+        self._view.face_colors = layer_builders.cell_color_table(self.state.cell_face_colors)
         self.state.save(self.indexed.cache.settings_path)
         controls = self.dock_widget.image_panel.cell_boundary_controls
         if controls is not None:
-            controls.set_colored_cell_count(len(self.state.cell_boundary_colors))
+            controls.set_colored_cell_count(self._colored_cell_count())
         if self.cell_boundary_layer is None:
             return
-        layer = self.cell_boundary_layer
-        layer.colormap = layer_builders.cell_boundary_colormap(self.state.cell_boundary_default_color, table.palette)
-        layer.contrast_limits = layer_builders.cell_boundary_contrast_limits(table)
-        layer.refresh()
+        for layer, table, default_color in (
+            (self.cell_boundary_layer, self._view.cell_colors, self.state.cell_boundary_default_color),
+            (self.cell_face_layer, self._view.face_colors, self._face_default_color()),
+        ):
+            layer.colormap = layer_builders.cell_colormap(default_color, table.palette)
+            layer.contrast_limits = layer_builders.cell_color_contrast_limits(table)
+            layer.refresh()
+        self.cell_face_layer.visible = self._faces_should_show()
 
     def pick_cell_id(self, x_um: float, y_um: float) -> int | None:
-        """Dataset-wide id of the segmented cell at (or nearest, within reach of) a world point,
-        using the currently displayed z plane/projection."""
+        """Dataset-wide id of the segmented cell containing a world point, in the currently
+        displayed z plane/projection, or None over background."""
         if self.cell_boundary_layer is None:
             return None
         meta = self.indexed.cell_boundary_metadata()
@@ -544,34 +599,40 @@ class MerfishViewerXPApp:
         height, width = meta["shape_yx"]
         row = round((y_um - origin_y) / pixel_size)
         col = round((x_um - origin_x) / pixel_size)
-        reach = math.ceil(CELL_PICK_MAX_DISTANCE_UM / pixel_size)
-        r0, r1 = max(row - reach, 0), min(row + reach + 1, height)
-        c0, c1 = max(col - reach, 0), min(col + reach + 1, width)
-        if r0 >= r1 or c0 >= c1:
+        if not (0 <= row < height and 0 <= col < width):
             return None
-        ids = layer_builders.ProjectedLevel(self.indexed.cell_boundary_pyramid()[0], self._view)
-        window = ids[r0:r1, c0:c1]
-        return layer_builders.nearest_cell_id(window, row - r0, col - c0, max_distance_px=reach)
+        labels = layer_builders.ProjectedLevel(self.indexed.cell_label_pyramid()[0], self._view)
+        cell_id = int(labels[row, col])
+        return cell_id or None
 
     def toggle_cell_color_at(self, x_um: float, y_um: float) -> int | None:
-        """Give the cell at a world point the highlight color, or restore it if it already has it."""
+        """Give the cell at a world point the highlight color on its boundary and/or face
+        (per `state.cell_click_target`), or restore them if they already have it."""
         # Notifications rather than viewer.status, which napari overwrites with the
         # cursor position as soon as the mouse event finishes.
         cell_id = self.pick_cell_id(x_um, y_um)
         if cell_id is None:
             show_info("No segmented cell here")
             return None
+        target = self.state.cell_click_target
+        parts = {
+            "boundary": [("boundary", self.state.cell_boundary_colors)],
+            "face": [("face", self.state.cell_face_colors)],
+            "boundary+face": [("boundary", self.state.cell_boundary_colors), ("face", self.state.cell_face_colors)],
+        }[target]
         highlight = self.state.cell_highlight_color
-        if self.state.cell_boundary_colors.get(cell_id, "").lower() == highlight.lower():
-            del self.state.cell_boundary_colors[cell_id]
-            new_color = "boundary color"
+        if all(colors.get(cell_id, "").lower() == highlight.lower() for _, colors in parts):
+            for _, colors in parts:
+                del colors[cell_id]
+            new_color = "default"
         else:
-            self.state.cell_boundary_colors[cell_id] = highlight
+            for _, colors in parts:
+                colors[cell_id] = highlight
             new_color = highlight
         self._apply_cell_colors()
         source = self.indexed.cell_id_source(cell_id)
         where = f" (FOV {source[0]}, mask label {source[1]})" if source else ""
-        show_info(f"Cell {cell_id}{where} -> {new_color}")
+        show_info(f"Cell {cell_id}{where}: {' and '.join(name for name, _ in parts)} -> {new_color}")
         return cell_id
 
     def _on_canvas_click_for_cell_coloring(self, _viewer, event):

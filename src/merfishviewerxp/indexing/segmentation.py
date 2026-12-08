@@ -1,18 +1,20 @@
-"""Build a global cell-boundary mosaic from per-FOV segmentation label masks.
+"""Build global cell-boundary and cell-label mosaics from per-FOV segmentation masks.
 
 Each FOV's mask is a (z, y, x) label image (0 = background, one integer per
-cell, numbered independently in every FOV). Neither blending nor
-mean-downsampling preserves labels, and full label images would be large, so
-the cache stores *boundaries*: a uint32 mosaic that holds a dataset-wide cell
-id on the inner edge of every cell in each z-plane and 0 elsewhere. A cell's
-id is its FOV's label offset plus its label within that FOV, so ids are unique
-across FOVs and stable as long as the masks don't change. The mosaic uses
-exactly the same global grid as the stain-image mosaic, so it overlays the
-images with no extra transform, and the viewer's z modes (single plane, max
-projection) apply to it unchanged.
+cell, numbered independently in every FOV). A cell's dataset-wide id is its
+FOV's label offset plus its label within that FOV, so ids are unique across
+FOVs and stable as long as the masks don't change. Two uint32 mosaics are
+cached, on exactly the same global grid as the stain-image mosaic (so they
+overlay the images with no extra transform, and the viewer's z modes apply to
+them unchanged):
 
-Where FOVs overlap, boundaries from every FOV are kept (union), so both
-segmentations of a cell in an overlap band remain visible (as two ids).
+- ``boundaries``: the cell id on the inner edge of every cell in each z-plane,
+  0 elsewhere. Pyramid levels take the max, so 1-pixel outlines survive
+  zooming out. Where FOVs overlap, every FOV's outlines are kept, so both
+  segmentations of a cell in an overlap band remain visible (as two ids).
+- ``labels``: the cell id on every pixel of every cell (for filling cell faces
+  and picking cells). Pyramid levels sample the nearest pixel. Where FOVs
+  overlap, the larger id (from the later FOV) wins per pixel.
 """
 
 from __future__ import annotations
@@ -39,13 +41,14 @@ from .image_mosaic import (
 logger = logging.getLogger(__name__)
 
 BOUNDARY_ARRAY_NAME = "boundaries"
-# Bump whenever the cached boundary representation changes, so existing caches rebuild it.
-# 1: uint8 0/1 boundaries. 2: uint32 dataset-wide cell ids on boundaries.
-SEGMENTATION_FORMAT_VERSION = 2
+LABEL_ARRAY_NAME = "labels"
+# Bump whenever the cached segmentation representation changes, so existing caches rebuild it.
+# 1: uint8 0/1 boundaries. 2: uint32 cell ids on boundaries. 3: plus a full cell-id label mosaic.
+SEGMENTATION_FORMAT_VERSION = 3
 
 
 @dataclass
-class BoundaryMosaicResult:
+class SegmentationMosaicResult:
     geometry: MosaicGeometry
     touched_chunks: set[tuple[int, int]]
     n_fovs: int
@@ -86,22 +89,20 @@ def _read_mask_labels(path: Path) -> np.ndarray:
     return mask
 
 
-def build_boundary_mosaic(
+def build_segmentation_mosaics(
     dataset: DatasetDescriptor,
     *,
-    level0_out_path: Path,
+    boundaries_level0_path: Path,
+    labels_level0_path: Path,
     chunk_size: int = 512,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> BoundaryMosaicResult:
-    """Write the level-0 cell-id boundary mosaic."""
+) -> SegmentationMosaicResult:
+    """Write the level-0 cell-id boundary and label mosaics."""
     geometry = compute_global_mosaic_geometry(dataset)
     fovs = [f for f in dataset.fovs if f.mask_path is not None and f.image_shape_zyx is not None]
-    out = create_array(
-        level0_out_path,
-        shape=(geometry.z_count, geometry.height_px, geometry.width_px),
-        chunks=(1, chunk_size, chunk_size),
-        dtype=np.uint32,
-    )
+    shape = (geometry.z_count, geometry.height_px, geometry.width_px)
+    boundaries_out = create_array(boundaries_level0_path, shape=shape, chunks=(1, chunk_size, chunk_size), dtype=np.uint32)
+    labels_out = create_array(labels_level0_path, shape=shape, chunks=(1, chunk_size, chunk_size), dtype=np.uint32)
 
     cell_id_ranges: list[tuple[int, int, int]] = []
     next_offset = 0
@@ -127,10 +128,15 @@ def build_boundary_mosaic(
             max_label = int(labels.max()) if labels.size else 0
             if next_offset + max_label > np.iinfo(np.uint32).max:
                 raise DatasetValidationError("Too many segmented cells for uint32 cell ids.")
-            cell_ids = np.where(label_boundaries(labels), labels.astype(np.uint32) + np.uint32(next_offset), 0)
-            crop = cell_ids[:, row0c - row0 : row1c - row0, col0c - col0 : col1c - col0].astype(np.uint32)
-            existing = out[:, row0c:row1c, col0c:col1c]
-            out[:, row0c:row1c, col0c:col1c] = np.maximum(existing, crop)
+            crop_rows, crop_cols = slice(row0c - row0, row1c - row0), slice(col0c - col0, col1c - col0)
+            cell_ids = np.where(labels != 0, labels.astype(np.uint32) + np.uint32(next_offset), np.uint32(0))
+            on_boundary = label_boundaries(labels)
+            region = (slice(None), slice(row0c, row1c), slice(col0c, col1c))
+            for out, values in (
+                (labels_out, cell_ids),
+                (boundaries_out, np.where(on_boundary, cell_ids, np.uint32(0))),
+            ):
+                out[region] = np.maximum(out[region], values[:, crop_rows, crop_cols])
             cell_id_ranges.append((fov.fov_id, next_offset, max_label))
             next_offset += max_label
         if progress_callback:
@@ -138,11 +144,11 @@ def build_boundary_mosaic(
 
     touched = touched_chunks_for_fovs(fovs, dataset, geometry, chunk_size=chunk_size)
     logger.info(
-        "Built cell-boundary mosaic from %d FOV masks (%d cell ids), geometry=%s",
+        "Built cell-boundary and label mosaics from %d FOV masks (%d cell ids), geometry=%s",
         len(cell_id_ranges),
         next_offset,
         geometry,
     )
-    return BoundaryMosaicResult(
+    return SegmentationMosaicResult(
         geometry=geometry, touched_chunks=touched, n_fovs=len(cell_id_ranges), cell_id_ranges=cell_id_ranges
     )

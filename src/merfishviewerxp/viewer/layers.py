@@ -34,25 +34,26 @@ class DisplayView:
     z_mode: str = "max_projection"  # "single" | "max_projection" | "max_projection_range"
     z_index: int = 0
     z_range: tuple[int, int] = (0, 0)
-    # Per-cell boundary colors; only read by cell-boundary levels.
+    # Per-cell colors, read by the cell-boundary and cell-face levels respectively.
     cell_colors: CellColorTable | None = None
+    face_colors: CellColorTable | None = None
 
 
 class ProjectedLevel:
     """One (z, y, x) pyramid level presented to napari as a lazy 2-D (y, x) array.
 
     Each read projects over z according to the shared `DisplayView`. With
-    ``color_cells`` the source holds cell ids and every z-plane is mapped to
-    boundary display values (see `CellColorTable`) before projecting, so a
-    recolored cell keeps its whole outline under max projection even where
-    another plane has a larger id.
+    ``color_table`` (the name of a `DisplayView` color-table field) the source
+    holds cell ids and every z-plane is mapped to display values (see
+    `CellColorTable`) before projecting, so a recolored cell keeps its whole
+    outline/face under max projection even where another plane has a larger id.
     """
 
-    def __init__(self, source, view: DisplayView, *, color_cells: bool = False) -> None:
+    def __init__(self, source, view: DisplayView, *, color_table: str | None = None) -> None:
         self._source = source
         self._view = view
-        self._color_cells = color_cells
-        self.dtype = np.dtype(np.uint8) if color_cells else np.dtype(source.dtype)
+        self._color_table = color_table
+        self.dtype = np.dtype(np.uint8) if color_table else np.dtype(source.dtype)
         self.shape = tuple(source.shape[1:])
         self.ndim = len(self.shape)
         self.size = int(np.prod(self.shape))
@@ -79,8 +80,8 @@ class ProjectedLevel:
             i = key.index(Ellipsis)
             key = key[:i] + (slice(None),) * (self.ndim - len(key) + 1) + key[i + 1 :]
         planes = np.asarray(self._source[(self._z_slice(), *key)])
-        if self._color_cells:
-            planes = color_cell_boundary_block(planes, self._view.cell_colors or _NO_CELL_COLORS)
+        if self._color_table:
+            planes = color_cell_block(planes, getattr(self._view, self._color_table) or _NO_CELL_COLORS)
         return planes.max(axis=0)
 
     def __array__(self, dtype=None, copy=None):
@@ -112,7 +113,31 @@ def visible_world_bounds(viewer) -> tuple[float, float, float, float]:
     return cx - half_width, cy - half_height, cx + half_width, cy + half_height
 
 
-def image_layer_kwargs(indexed: IndexedDataset, channel_id: str, view: DisplayView) -> dict:
+# Per-channel stain colors. Each channel is drawn with a black -> color ramp
+# (the `additive` blending below makes black transparent), so one hex color
+# fully describes a channel's appearance.
+DEFAULT_CHANNEL_COLORS = {"nucleus": "#ffffff", "membrane": "#00ffff"}
+FALLBACK_CHANNEL_COLOR = "#ffffff"
+
+
+def default_channel_color(channel_id: str) -> str:
+    return DEFAULT_CHANNEL_COLORS.get(channel_id, FALLBACK_CHANNEL_COLOR)
+
+
+def channel_colormap(color_hex: str):
+    """Linear black -> `color_hex` colormap for a stain channel."""
+    from napari.utils.colormaps import Colormap
+
+    # A distinct name per color: napari caches colormaps by name, so reusing
+    # one name for different colors would show a stale ramp.
+    return Colormap(
+        colors=[(0.0, 0.0, 0.0, 1.0), (*hex_to_rgb(color_hex), 1.0)],
+        name=f"channel_{color_hex.lstrip('#').lower()}",
+        display_name=color_hex,
+    )
+
+
+def image_layer_kwargs(indexed: IndexedDataset, channel_id: str, view: DisplayView, *, color: str | None = None) -> dict:
     meta = indexed.mosaic_metadata()[channel_id]
     origin_x, origin_y = meta["origin_world_um"]
     pixel_size_x, pixel_size_y = meta["pixel_size_um"]
@@ -122,22 +147,25 @@ def image_layer_kwargs(indexed: IndexedDataset, channel_id: str, view: DisplayVi
         "name": channel_id,
         "scale": (pixel_size_y, pixel_size_x),
         "translate": (origin_y, origin_x),
-        "colormap": "cyan" if channel_id == "membrane" else "gray",
+        "colormap": channel_colormap(color or default_channel_color(channel_id)),
         "blending": "additive",
     }
 
 
 CELL_BOUNDARY_LAYER_NAME = "Cell boundaries"
+CELL_FACE_LAYER_NAME = "Cell faces"
 DEFAULT_CELL_BOUNDARY_COLOR = "#ff00ff"
+DEFAULT_CELL_FACE_COLOR = "#ff00ff"
+DEFAULT_CELL_FACE_OPACITY = 0.3
 DEFAULT_CELL_HIGHLIGHT_COLOR = "#ffff00"
-# Display values: 0 = not a boundary (transparent), 1 = default color, 2.. = per-cell colors.
+# Display values: 0 = no cell here (transparent), 1 = default color, 2.. = per-cell colors.
 _FIRST_OVERRIDE_INDEX = 2
 _MAX_OVERRIDE_COLORS = 255 - _FIRST_OVERRIDE_INDEX
 
 
 @dataclass(frozen=True)
 class CellColorTable:
-    """Per-cell boundary color overrides, as a sorted lookup used to color tiles."""
+    """Per-cell color overrides, as a sorted lookup used to color tiles."""
 
     cell_ids: np.ndarray  # sorted uint32 cell ids that have an override
     display_index: np.ndarray  # uint8 display value for each of those ids
@@ -159,7 +187,7 @@ def cell_color_table(cell_colors: dict[int, str]) -> CellColorTable:
     return CellColorTable(cell_ids=cell_ids, display_index=display_index, palette=palette)
 
 
-def color_cell_boundary_block(block: np.ndarray, table: CellColorTable) -> np.ndarray:
+def color_cell_block(block: np.ndarray, table: CellColorTable) -> np.ndarray:
     """Map a block of cell ids to display values (see `CellColorTable`)."""
     out = (block > 0).astype(np.uint8)
     if table.cell_ids.size:
@@ -169,58 +197,66 @@ def color_cell_boundary_block(block: np.ndarray, table: CellColorTable) -> np.nd
     return out
 
 
-def cell_boundary_colormap(default_color: str, palette: tuple[str, ...]):
+def cell_colormap(default_color: str | None, palette: tuple[str, ...]):
+    """Discrete colormap for display values; ``default_color=None`` leaves cells without an
+    override transparent (e.g. faces when "fill all cells" is off)."""
     from napari.utils.colormaps import Colormap
 
-    colors = [(0.0, 0.0, 0.0, 0.0), (*hex_to_rgb(default_color), 1.0)] + [(*hex_to_rgb(c), 1.0) for c in palette]
+    default_rgba = (*hex_to_rgb(default_color), 1.0) if default_color else (0.0, 0.0, 0.0, 0.0)
+    colors = [(0.0, 0.0, 0.0, 0.0), default_rgba] + [(*hex_to_rgb(c), 1.0) for c in palette]
     n = len(colors)
     # One bin per integer display value 0..n-1 once scaled by contrast limits (0, n - 1).
     controls = [0.0] + [(k + 0.5) / (n - 1) for k in range(n - 1)] + [1.0]
-    return Colormap(colors=colors, controls=controls, interpolation="zero", name="cell_boundaries")
+    return Colormap(colors=colors, controls=controls, interpolation="zero", name="cell_colors")
 
 
-def cell_boundary_contrast_limits(table: CellColorTable) -> tuple[int, int]:
+def cell_color_contrast_limits(table: CellColorTable) -> tuple[int, int]:
     return 0, len(table.palette) + _FIRST_OVERRIDE_INDEX - 1
 
 
-def cell_boundary_layer_kwargs(indexed: IndexedDataset, view: DisplayView, *, default_color: str) -> dict:
+def _cell_layer_kwargs(
+    indexed: IndexedDataset, levels, view: DisplayView, *, name: str, color_table: str, default_color: str | None
+) -> dict:
     meta = indexed.cell_boundary_metadata()
     origin_x, origin_y = meta["origin_world_um"]
     pixel_size_x, pixel_size_y = meta["pixel_size_um"]
-    table = view.cell_colors or _NO_CELL_COLORS
+    table = getattr(view, color_table) or _NO_CELL_COLORS
     return {
-        "data": [ProjectedLevel(level, view, color_cells=True) for level in indexed.cell_boundary_pyramid()],
+        "data": [ProjectedLevel(level, view, color_table=color_table) for level in levels],
         "multiscale": True,
-        "name": CELL_BOUNDARY_LAYER_NAME,
+        "name": name,
         "scale": (pixel_size_y, pixel_size_x),
         "translate": (origin_y, origin_x),
-        "colormap": cell_boundary_colormap(default_color, table.palette),
-        "contrast_limits": cell_boundary_contrast_limits(table),
+        "colormap": cell_colormap(default_color, table.palette),
+        "contrast_limits": cell_color_contrast_limits(table),
         "blending": "translucent",
         "interpolation2d": "nearest",
     }
 
 
-def nearest_cell_id(window: np.ndarray, row: int, col: int, *, max_distance_px: float) -> int | None:
-    """Cell id of the boundary pixel nearest to (row, col) in a 2-D cell-id window.
-
-    From inside a cell, the nearest boundary pixel is that cell's own inner
-    edge (any other cell's edge lies beyond it), so this picks the clicked cell.
-    """
-    height, width = window.shape
-    if not (0 <= row < height and 0 <= col < width) or not window.any():
-        return None
-    from scipy.ndimage import distance_transform_edt
-
-    distance, (rows, cols) = distance_transform_edt(window == 0, return_indices=True)
-    if distance[row, col] > max_distance_px:
-        return None
-    return int(window[rows[row, col], cols[row, col]])
+def cell_boundary_layer_kwargs(indexed: IndexedDataset, view: DisplayView, *, default_color: str) -> dict:
+    return _cell_layer_kwargs(
+        indexed,
+        indexed.cell_boundary_pyramid(),
+        view,
+        name=CELL_BOUNDARY_LAYER_NAME,
+        color_table="cell_colors",
+        default_color=default_color,
+    )
 
 
-def spot_table_to_points(
-    table: pa.Table, color_overrides: dict[int, str] | None = None
-) -> tuple[np.ndarray, np.ndarray, dict]:
+def cell_face_layer_kwargs(indexed: IndexedDataset, view: DisplayView, *, default_color: str | None) -> dict:
+    return _cell_layer_kwargs(
+        indexed,
+        indexed.cell_label_pyramid(),
+        view,
+        name=CELL_FACE_LAYER_NAME,
+        color_table="face_colors",
+        default_color=default_color,
+    )
+
+
+def spot_table_to_points(table: pa.Table, color_overrides: dict[int, str] | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
     """Return (coords, face_colors, features) for a Points layer from a query result.
 
     `color_overrides` maps `gene_id` to a user-chosen hex color (spec-adjacent

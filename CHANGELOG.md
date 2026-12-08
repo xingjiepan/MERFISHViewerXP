@@ -17,6 +17,17 @@
   cells by clicking them with a chosen highlight color (click again to
   restore; "Clear cell colors" resets all). Colors persist in
   `settings.json` and are dropped if the masks change.
+- Cell faces: the segmentation cache (format 3) adds a full cell-id label
+  mosaic (nearest-pixel pyramid), shown as a "Cell faces" layer under the
+  boundaries. Fill all cells with a face color, choose the face opacity
+  (alpha), and pick whether clicking a cell colors its boundary, face, or
+  both. Clicking now selects the cell whose mask contains the cursor rather
+  than the nearest outline.
+- Per-channel stain colors: the Images panel's nucleus and membrane sections
+  gain a Color swatch that recolors that channel's layer (black -> chosen
+  color, additive). Defaults are unchanged (white nucleus, cyan membrane) and
+  the choices persist in `settings.json`. The channel visibility and opacity
+  controls now also open on their saved values instead of always on/100%.
 - Fix: changing the z mode or recoloring cells no longer replaces image
   layers' data. napari reset the layer to its coarsest level while keeping
   the zoomed-in region, slicing an empty tile that some OpenGL drivers reject

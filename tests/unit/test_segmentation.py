@@ -62,6 +62,18 @@ def test_max_reduction_pyramid_keeps_one_pixel_lines(tmp_path):
         assert arr.sum() == arr.shape[2], f"level {level_idx}: line should stay one pixel thick"
 
 
+def test_nearest_reduction_pyramid_never_invents_labels(tmp_path):
+    level0 = create_array(tmp_path / "0", shape=(1, 128, 128), chunks=(1, 32, 32), dtype=np.uint32)
+    level0[0, :, :64] = 7
+    level0[0, :, 64:] = 1_000_000
+
+    created = build_pyramid(tmp_path / "0", tmp_path, chunk_size=32, min_dim_px=32, reduction="nearest")
+
+    for level_idx in created:
+        values = set(np.unique(zarr.open_array(str(tmp_path / str(level_idx)), mode="r")[:]).tolist())
+        assert values == {7, 1_000_000}, f"level {level_idx}: {values}"
+
+
 def test_mean_reduction_is_still_the_default(tmp_path):
     level0 = create_array(tmp_path / "0", shape=(1, 64, 64), chunks=(1, 32, 32), dtype=np.float32)
     level0[0, 0:2, 0:2] = [[4.0, 0.0], [0.0, 0.0]]

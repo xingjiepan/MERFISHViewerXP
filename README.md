@@ -46,31 +46,44 @@ Reopening an unchanged dataset reuses the cache; changes to `positions.csv`,
 `microscope_parameters.json`, codebooks, barcode exports, or segmentation
 masks selectively invalidate only the affected components.
 
+## Image channel colors
+
+Each stain channel in the **Images** panel has a **Color** swatch next to its
+visibility and opacity controls: click it to pick any color for that channel
+(nucleus is white and membrane cyan by default). Channels are drawn additively
+over a black floor, so overlapping signal mixes the two colors. The choices are
+saved in the cache's `settings.json` and restored next session.
+
 ## Cell segmentation boundaries
 
 If `CellPoseSegment/images` contains per-FOV label masks
 (`segmented_mask<fov>.tif`), indexing also builds a cell-boundary overlay:
 the inner edge of every segmented cell, computed per z-plane and placed on
-the same global grid as the stain images. Each boundary pixel stores a
-dataset-wide cell id (the FOV's id offset plus the cell's label in that FOV's
-mask). Toggle the overlay under **Images → Cell boundaries** in the dock
-widget (off by default; the choice is remembered). It follows the image z
-mode (single plane or max projection). Where FOVs overlap, boundaries from
-both FOVs are shown. Masks added to an already-indexed experiment only
-trigger the boundary build, not a rebuild of the stain mosaics. Each mask
-must have the same (z, y, x) shape as its FOV's stain images; pass
+the same global grid as the stain images, plus a full label mosaic for
+filling cell faces. Both store a dataset-wide cell id (the FOV's id offset
+plus the cell's label in that FOV's mask). Toggle the overlay under
+**Images → Cell segmentation** in the dock widget (off by default; the
+choice is remembered). It follows the image z mode (single plane or max
+projection). Where FOVs overlap, boundaries from both FOVs are shown, and
+faces show the later FOV's cell. Masks added to an already-indexed experiment
+only trigger the segmentation build, not a rebuild of the stain mosaics. Each
+mask must have the same (z, y, x) shape as its FOV's stain images; pass
 `--no-segmentation` to skip the overlay.
 
-Boundary colors, in the same panel:
+Colors, in the same panel:
 
-- **Boundary color** sets the color of every cell's boundary.
-- **Highlight** picks a color, and **Click cells to color** turns on
-  per-cell coloring: click a cell to give its boundary the highlight color,
-  click it again to restore the boundary color. A click selects the cell
-  whose edge is nearest (within 15 µm), in the currently displayed z plane
-  or projection; dragging still pans. A notification reports the cell's id,
-  FOV, and mask label.
-- **Clear cell colors** restores every cell.
+- **Boundary color** / **Boundary opacity** set every cell's outline.
+- **Face**: **Fill all cells** fills every cell with the face color (the
+  swatch next to it); **Face opacity** is the alpha of all face colors,
+  independent of the boundary opacity.
+- **Click colors** chooses what clicking a cell colors: its boundary, its
+  face, or both. **Highlight** picks the color, and **Click cells to color**
+  turns clicking on: click a cell to give it the highlight color, click it
+  again to restore the defaults. A click selects the cell whose mask contains
+  the cursor, in the currently displayed z plane or projection (clicking
+  background selects nothing); dragging still pans. A notification reports
+  the cell's id, FOV, and mask label.
+- **Clear cell colors** restores every cell's boundary and face.
 
 Colors are saved in the cache's `settings.json` and restored next session.
 Per-cell colors are dropped if the segmentation masks change, since cell ids

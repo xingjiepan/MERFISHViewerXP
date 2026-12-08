@@ -13,7 +13,12 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from ..model.spots import MAX_VISIBLE_POINTS_DEFAULT
-from .layers import DEFAULT_CELL_BOUNDARY_COLOR, DEFAULT_CELL_HIGHLIGHT_COLOR
+from .layers import (
+    DEFAULT_CELL_BOUNDARY_COLOR,
+    DEFAULT_CELL_FACE_COLOR,
+    DEFAULT_CELL_FACE_OPACITY,
+    DEFAULT_CELL_HIGHLIGHT_COLOR,
+)
 
 
 class ViewerState(BaseModel):
@@ -23,6 +28,9 @@ class ViewerState(BaseModel):
     image_visibility: dict[str, bool] = Field(default_factory=dict)
     image_opacity: dict[str, float] = Field(default_factory=dict)
     image_contrast: dict[str, tuple[float, float] | None] = Field(default_factory=dict)
+    # Per-channel display color (hex); a channel without an entry uses
+    # layers.default_channel_color (white nucleus, cyan membrane).
+    image_colors: dict[str, str] = Field(default_factory=dict)
     z_mode: str = "max_projection"  # "single" | "max_projection" | "max_projection_range"
     z_index: int = 0
     z_range: tuple[int, int] = (0, 0)
@@ -57,7 +65,15 @@ class ViewerState(BaseModel):
     cell_highlight_color: str = DEFAULT_CELL_HIGHLIGHT_COLOR
     # Per-cell boundary color overrides, keyed by dataset-wide cell id.
     cell_boundary_colors: dict[int, str] = Field(default_factory=dict)
-    # Mask inventory hash the ids above refer to; ids are only stable while the masks are unchanged.
+    # Cell faces (filled masks): every cell in the default face color when
+    # `cell_face_fill_all`, plus per-cell overrides; drawn at `cell_face_opacity`.
+    cell_face_fill_all: bool = False
+    cell_face_default_color: str = DEFAULT_CELL_FACE_COLOR
+    cell_face_opacity: float = DEFAULT_CELL_FACE_OPACITY
+    cell_face_colors: dict[int, str] = Field(default_factory=dict)
+    # What clicking a cell colors: "boundary" | "face" | "boundary+face".
+    cell_click_target: str = "boundary+face"
+    # Mask inventory hash the cell ids above refer to; ids are only stable while the masks are unchanged.
     cell_boundary_colors_source: str | None = None
 
     viewport_bounds_um: tuple[float, float, float, float] | None = None
@@ -85,6 +101,7 @@ class ViewerState(BaseModel):
             "point_opacity": self.point_opacity,
             "image_visibility": self.image_visibility,
             "image_opacity": self.image_opacity,
+            "image_colors": self.image_colors,
             "show_fov_boundaries": self.show_fov_boundaries,
             "show_fov_ids": self.show_fov_ids,
             "show_cell_boundaries": self.show_cell_boundaries,
@@ -92,6 +109,11 @@ class ViewerState(BaseModel):
             "cell_boundary_default_color": self.cell_boundary_default_color,
             "cell_highlight_color": self.cell_highlight_color,
             "cell_boundary_colors": self.cell_boundary_colors,
+            "cell_face_fill_all": self.cell_face_fill_all,
+            "cell_face_default_color": self.cell_face_default_color,
+            "cell_face_opacity": self.cell_face_opacity,
+            "cell_face_colors": self.cell_face_colors,
+            "cell_click_target": self.cell_click_target,
             "cell_boundary_colors_source": self.cell_boundary_colors_source,
             "z_mode": self.z_mode,
             "z_index": self.z_index,
@@ -141,4 +163,5 @@ class ViewerState(BaseModel):
             # coexist with a stale string-keyed entry instead of replacing it.
             state.gene_colors = {int(k): v for k, v in state.gene_colors.items()}
             state.cell_boundary_colors = {int(k): v for k, v in state.cell_boundary_colors.items()}
+            state.cell_face_colors = {int(k): v for k, v in state.cell_face_colors.items()}
         return state

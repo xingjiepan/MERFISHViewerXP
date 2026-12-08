@@ -79,7 +79,7 @@ def test_boundary_pyramid_levels_are_readable(indexed_with_masks):
 def test_each_fovs_cell_gets_its_own_id_that_maps_back_to_its_mask(indexed_with_masks):
     indexed, _, info = indexed_with_masks
     meta = indexed.cell_boundary_metadata()
-    assert meta["format_version"] == 2
+    assert meta["format_version"] == 3
     assert meta["n_cell_ids"] == 4  # one cell (label 1) per FOV
     level0 = indexed.cell_boundary_pyramid()[0]
 
@@ -92,6 +92,25 @@ def test_each_fovs_cell_gets_its_own_id_that_maps_back_to_its_mask(indexed_with_
         assert indexed.cell_id_source(cell_id) == (fov_id, 1)
     assert indexed.cell_id_source(0) is None
     assert indexed.cell_id_source(999) is None
+
+
+def test_label_mosaic_fills_each_cell_with_its_id(indexed_with_masks):
+    indexed, _, info = indexed_with_masks
+    meta = indexed.cell_boundary_metadata()
+    boundaries = indexed.cell_boundary_pyramid()[0]
+    labels_levels = indexed.cell_label_pyramid()
+    labels = labels_levels[0]
+    assert labels.dtype == np.uint32 and labels.shape == boundaries.shape
+
+    for fov_id in info["expected_marker_world_um"]:
+        corner_row, corner_col = _mosaic_pixel(indexed, meta, *info["expected_marker_world_um"][fov_id])
+        inside_row, inside_col = _mosaic_pixel(indexed, meta, *info["expected_cell_interior_world_um"][fov_id])
+        cell_id = int(boundaries[0, corner_row, corner_col])
+        assert labels[0, corner_row, corner_col] == cell_id  # the outline belongs to the cell
+        assert labels[0, inside_row, inside_col] == cell_id  # and so does its interior
+        assert boundaries[0, inside_row, inside_col] == 0
+    assert (labels[:] > 0).sum() > (boundaries[:] > 0).sum()
+    assert set(np.unique(labels_levels[-1][:]).tolist()) <= {0, *range(1, meta["n_cell_ids"] + 1)}
 
 
 def test_boundaries_in_the_previous_format_are_rebuilt_once(tmp_path):
@@ -107,7 +126,7 @@ def test_boundaries_in_the_previous_format_are_rebuilt_once(tmp_path):
     images_mtime = images_zarray.stat().st_mtime_ns
 
     rebuilt = index_dataset(MerfishDataset.open(root), cache_dir=cache_dir, config=AppConfig())
-    assert rebuilt.segmentation_format_version == 2
+    assert rebuilt.segmentation_format_version == 3
     assert images_zarray.stat().st_mtime_ns == images_mtime, "stain mosaics must not be rebuilt"
     again = index_dataset(MerfishDataset.open(root), cache_dir=cache_dir, config=AppConfig())
     assert again.updated_at == rebuilt.updated_at  # nothing left to rebuild

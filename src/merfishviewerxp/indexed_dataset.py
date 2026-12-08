@@ -18,7 +18,7 @@ import zarr
 
 from .errors import MerfishViewerXPError
 from .indexing.manifest import Manifest, load_manifest
-from .indexing.segmentation import BOUNDARY_ARRAY_NAME, SEGMENTATION_FORMAT_VERSION
+from .indexing.segmentation import BOUNDARY_ARRAY_NAME, LABEL_ARRAY_NAME, SEGMENTATION_FORMAT_VERSION
 from .model.spots import DEFAULT_SPATIAL_TILE_SIZE_UM, MAX_VISIBLE_POINTS_DEFAULT
 from .model.transforms import MicroscopeTransformParameters
 from .query.lod import apply_lod
@@ -167,6 +167,15 @@ class IndexedDataset:
                 "or not indexed; run `merfishviewerxp index <experiment>`."
             )
         return _open_pyramid_levels(self.cache.segmentation_dir / BOUNDARY_ARRAY_NAME)
+
+    def cell_label_pyramid(self) -> list[zarr.Array]:
+        """uint32 (z, y, x) pyramid levels: the dataset-wide cell id on every pixel of
+        every segmented cell, 0 on background (see indexing.segmentation)."""
+        if not self.has_cell_boundaries():
+            raise MerfishViewerXPError(
+                f"No cell-label cache under {self.cache.segmentation_dir}; run `merfishviewerxp index <experiment>`."
+            )
+        return _open_pyramid_levels(self.cache.segmentation_dir / LABEL_ARRAY_NAME)
 
 
 def _open_pyramid_levels(pyramid_dir: Path) -> list[zarr.Array]:

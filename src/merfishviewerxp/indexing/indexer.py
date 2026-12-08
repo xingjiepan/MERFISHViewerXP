@@ -105,26 +105,35 @@ def _build_segmentation(
             report("segmentation", "no segmentation masks found; removed stale cell-boundary cache")
         return
 
-    report("segmentation", "building cell-boundary mosaic from segmentation masks")
+    report("segmentation", "building cell-boundary and label mosaics from segmentation masks")
     tmp_seg = cache.tmp_dir / "segmentation.zarr"
-    level0_path = tmp_seg / segmentation_mod.BOUNDARY_ARRAY_NAME / "0"
+    boundaries_dir = tmp_seg / segmentation_mod.BOUNDARY_ARRAY_NAME
+    labels_dir = tmp_seg / segmentation_mod.LABEL_ARRAY_NAME
 
     def seg_progress(done: int, total: int) -> None:
         if done % 50 == 0 or done == total:
             report("segmentation", f"{done}/{total} FOV masks placed")
 
-    result = segmentation_mod.build_boundary_mosaic(
-        dataset, level0_out_path=level0_path, chunk_size=config.images.chunk_size, progress_callback=seg_progress
+    result = segmentation_mod.build_segmentation_mosaics(
+        dataset,
+        boundaries_level0_path=boundaries_dir / "0",
+        labels_level0_path=labels_dir / "0",
+        chunk_size=config.images.chunk_size,
+        progress_callback=seg_progress,
     )
     if build_pyramid_levels:
-        report("segmentation", "building cell-boundary pyramid")
-        pyramid_mod.build_pyramid(
-            level0_path,
-            tmp_seg / segmentation_mod.BOUNDARY_ARRAY_NAME,
-            chunk_size=config.images.chunk_size,
-            active_chunks=result.touched_chunks,
-            reduction="max",
-        )
+        for name, pyramid_dir, reduction in (
+            ("cell-boundary", boundaries_dir, "max"),
+            ("cell-label", labels_dir, "nearest"),
+        ):
+            report("segmentation", f"building {name} pyramid")
+            pyramid_mod.build_pyramid(
+                pyramid_dir / "0",
+                pyramid_dir,
+                chunk_size=config.images.chunk_size,
+                active_chunks=result.touched_chunks,
+                reduction=reduction,
+            )
     geometry = result.geometry
     metadata = {
         segmentation_mod.BOUNDARY_ARRAY_NAME: {

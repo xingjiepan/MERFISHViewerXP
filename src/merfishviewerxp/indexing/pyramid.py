@@ -13,11 +13,13 @@ from ..storage.zarr_store import create_array
 logger = logging.getLogger(__name__)
 
 
-REDUCTIONS = ("mean", "max")
+REDUCTIONS = ("mean", "max", "nearest")
 
 
 def _downsample_block(block: np.ndarray, factor: int, reduction: str = "mean") -> np.ndarray:
-    """Downsample a (z, y, x) block by `factor` in y and x (area mean, or max)."""
+    """Downsample a (z, y, x) block by `factor` in y and x (area mean, max, or nearest)."""
+    if reduction == "nearest":
+        return block[:, ::factor, ::factor]
     _z, h, w = block.shape
     pad_h = (-h) % factor
     pad_w = (-w) % factor
@@ -49,9 +51,11 @@ def build_pyramid(
     scanning the full -- potentially mostly-empty -- bounding-box grid.
     Remapped level-to-level assuming a fixed chunk size and downsample_factor.
 
-    ``reduction`` is ``"mean"`` for fluorescence intensity (spec 8.7) or
-    ``"max"`` for binary overlays such as cell boundaries, where averaging
-    would fade 1-pixel lines away at coarser levels.
+    ``reduction`` is ``"mean"`` for fluorescence intensity (spec 8.7),
+    ``"max"`` for thin overlays such as cell boundaries, where averaging
+    would fade 1-pixel lines away at coarser levels, or ``"nearest"`` for
+    label images, where any combining of neighboring values would invent
+    labels.
     """
     if reduction not in REDUCTIONS:
         raise ValueError(f"Unknown reduction {reduction!r}; expected one of {REDUCTIONS}")
