@@ -5,7 +5,9 @@ The MERFISHViewerXP spec's dataset contract names the folder pattern
 ``ExportBarcodes_CB*``. Discovery below accepts any ``*Barcodes_CB<n>``
 directory that directly contains ``barcodes.csv``, which matches both
 spellings, and logs exactly which directory was resolved for each codebook
-index so this is never a silent guess.
+index so this is never a silent guess. Single-codebook MERlin runs drop the
+suffix (``ExportBarcodes/barcodes.csv``); such a folder is read as codebook
+index 0, but only when no ``*Barcodes_CB<n>`` folder exists.
 
 When the source CSV already carries global (world) coordinates -- as MERlin
 does today -- those are used directly as the most authoritative source of
@@ -33,6 +35,7 @@ from .aliases import BARCODE_ALIASES, resolve_column
 logger = logging.getLogger(__name__)
 
 _EXPORT_DIR_RE = re.compile(r".*Barcodes_CB(?P<index>\d+)$", re.IGNORECASE)
+_SINGLE_CODEBOOK_EXPORT_DIR_RE = re.compile(r".*Barcodes$", re.IGNORECASE)
 
 
 @dataclass
@@ -44,19 +47,30 @@ class BarcodeExportInfo:
 
 def discover_barcode_exports(root: Path) -> list[BarcodeExportInfo]:
     by_index: dict[int, list[tuple[str, Path]]] = {}
+    single_codebook: list[tuple[str, Path]] = []
     for entry in sorted(root.iterdir()):
         if not entry.is_dir():
             continue
-        match = _EXPORT_DIR_RE.match(entry.name)
-        if not match:
-            continue
         csv_path = entry / "barcodes.csv"
-        if csv_path.is_file():
+        if not csv_path.is_file():
+            continue
+        match = _EXPORT_DIR_RE.match(entry.name)
+        if match:
             by_index.setdefault(int(match.group("index")), []).append((entry.name, csv_path))
+        elif _SINGLE_CODEBOOK_EXPORT_DIR_RE.match(entry.name):
+            single_codebook.append((entry.name, csv_path))
+
+    if not by_index and single_codebook:
+        logger.info(
+            "No '*Barcodes_CB<n>' folders; reading single-codebook export(s) %s as codebook index 0",
+            [e[0] for e in single_codebook],
+        )
+        by_index[0] = single_codebook
 
     if not by_index:
         raise DatasetValidationError(
-            f"No '*Barcodes_CB<n>/barcodes.csv' export folders were found under {root}.\n"
+            f"No '*Barcodes_CB<n>/barcodes.csv' or single-codebook '*Barcodes/barcodes.csv' export "
+            f"folders were found under {root}.\n"
             "MERFISHViewerXP requires at least one decoded-barcode export."
         )
 

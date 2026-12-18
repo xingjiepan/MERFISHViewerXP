@@ -2,8 +2,10 @@
 
 Filenames under ``CellPoseSegment/images`` vary across MERlin runs, so
 discovery is pattern-based and configurable (spec section 5). Exact
-filenames observed in practice: ``raw_nuclear_images<fov>.tif``,
-``raw_membrane_images<fov>.tif``, and ``segmented_mask<fov>.tif``. The
+filenames observed in practice: ``raw_nuclear_images<fov>.tif`` /
+``raw_membrane_images<fov>.tif``, or ``preprocessed_nuclear_images<fov>.tif``
+/ ``preprocessed_membrane_images<fov>.tif`` in MERlin variants that save the
+CellPose-preprocessed stacks instead, plus ``segmented_mask<fov>.tif``. The
 segmentation mask is a per-FOV cell label image, not a stain channel, so it
 is discovered separately (:func:`discover_fov_masks`) and never enters the
 intensity mosaic.
@@ -32,10 +34,21 @@ from ...model.transforms import MicroscopeTransformParameters, local_pixel_to_wo
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CHANNEL_PATTERNS: dict[str, str] = {
-    "nucleus": r"^raw_nuclear_images(?P<fov>\d+)\.tiff?$",
-    "membrane": r"^raw_membrane_images(?P<fov>\d+)\.tiff?$",
-}
+# Known MERlin naming variants, tried in order when no override is given. The
+# first set that matches any file wins; sets are never mixed, so a directory
+# holding both raw_* and preprocessed_* stacks keeps using raw_*.
+DEFAULT_CHANNEL_PATTERN_SETS: tuple[dict[str, str], ...] = (
+    {
+        "nucleus": r"^raw_nuclear_images(?P<fov>\d+)\.tiff?$",
+        "membrane": r"^raw_membrane_images(?P<fov>\d+)\.tiff?$",
+    },
+    {
+        "nucleus": r"^preprocessed_nuclear_images(?P<fov>\d+)\.tiff?$",
+        "membrane": r"^preprocessed_membrane_images(?P<fov>\d+)\.tiff?$",
+    },
+)
+
+DEFAULT_CHANNEL_PATTERNS: dict[str, str] = DEFAULT_CHANNEL_PATTERN_SETS[0]
 
 DEFAULT_MASK_PATTERN = r"^segmented_mask(?P<fov>\d+)\.tiff?$"
 
@@ -70,13 +83,39 @@ def discover_fov_images(
             "MERFISHViewerXP requires nucleus/membrane image stacks under CellPoseSegment/images."
         )
 
-    patterns = {ch: re.compile(pat, re.IGNORECASE) for ch, pat in (channel_patterns or DEFAULT_CHANNEL_PATTERNS).items()}
+    pattern_sets = (channel_patterns,) if channel_patterns else DEFAULT_CHANNEL_PATTERN_SETS
+    entries = [entry for entry in sorted(images_dir.iterdir()) if entry.is_file()]
+    tried: list[dict[str, str]] = []
+    for pattern_set in pattern_sets:
+        result = _match_channel_images(images_dir, entries, pattern_set)
+        if result:
+            logger.info("Discovered images for %d FOVs under %s", len(result), images_dir)
+            return result
+        tried.append(pattern_set)
+
+    tried_text = "\n".join(f"  {pattern_set}" for pattern_set in tried)
+    raise DatasetValidationError(
+        f"No FOV images matched known filename patterns under {images_dir}.\n"
+        f"Tried patterns:\n{tried_text}\n"
+        "Provide --nucleus-pattern/--membrane-pattern (a regex with a (?P<fov>\\d+) group) "
+        "for this MERlin variant."
+    )
+
+
+def _match_channel_images(
+    images_dir: Path, entries: list[Path], channel_patterns: dict[str, str]
+) -> dict[int, dict[str, Path]]:
+    patterns = {ch: re.compile(pat, re.IGNORECASE) for ch, pat in channel_patterns.items()}
+    for channel_id, pattern in patterns.items():
+        if "fov" not in pattern.groupindex:
+            raise DatasetValidationError(
+                f"The {channel_id} filename pattern {pattern.pattern!r} has no (?P<fov>\\d+) group, "
+                "so FOV ids cannot be read from filenames."
+            )
 
     result: dict[int, dict[str, Path]] = {}
     ambiguous: list[str] = []
-    for entry in sorted(images_dir.iterdir()):
-        if not entry.is_file():
-            continue
+    for entry in entries:
         hits = []
         for channel_id, pattern in patterns.items():
             match = pattern.match(entry.name)
@@ -94,17 +133,8 @@ def discover_fov_images(
             directory=str(images_dir),
             ambiguous_files=ambiguous,
             suggestion="These files matched more than one channel pattern. Provide explicit "
-            "nucleus_pattern/membrane_pattern config overrides to disambiguate.",
+            "--nucleus-pattern/--membrane-pattern overrides to disambiguate.",
         )
-
-    if not result:
-        raise DatasetValidationError(
-            f"No FOV images matched known filename patterns under {images_dir}.\n"
-            f"Tried patterns: {patterns}.\n"
-            "Provide --nucleus-pattern/--membrane-pattern config overrides for this MERlin variant."
-        )
-
-    logger.info("Discovered images for %d FOVs under %s", len(result), images_dir)
     return result
 
 

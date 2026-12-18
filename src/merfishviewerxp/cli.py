@@ -18,15 +18,32 @@ from .storage.cache import CacheManager
 
 app = typer.Typer(add_completion=False, help="Interactive viewer for MERlin MERFISH decoding results.")
 
+_PATTERN_HELP = (
+    "Regex for {channel} image filenames under CellPoseSegment/images, with a (?P<fov>\\d+) group. "
+    "Default: raw_{stem}_images<fov>.tif, else preprocessed_{stem}_images<fov>.tif."
+)
+NucleusPatternOption = typer.Option(
+    None, "--nucleus-pattern", help=_PATTERN_HELP.format(channel="nucleus", stem="nuclear")
+)
+MembranePatternOption = typer.Option(
+    None, "--membrane-pattern", help=_PATTERN_HELP.format(channel="membrane", stem="membrane")
+)
+
 
 def _cli_overrides(
     *,
-    tile_size_um: float | None,
-    image_chunk_size: int | None,
-    overlap_mode: str | None,
-    fov_crop_px: int | None,
+    tile_size_um: float | None = None,
+    image_chunk_size: int | None = None,
+    overlap_mode: str | None = None,
+    fov_crop_px: int | None = None,
+    nucleus_pattern: str | None = None,
+    membrane_pattern: str | None = None,
 ) -> dict:
     overrides: dict = {"images": {}, "spots": {}}
+    if nucleus_pattern is not None:
+        overrides["images"]["nucleus_pattern"] = nucleus_pattern
+    if membrane_pattern is not None:
+        overrides["images"]["membrane_pattern"] = membrane_pattern
     if tile_size_um is not None:
         overrides["spots"]["spatial_tile_size_um"] = tile_size_um
     if image_chunk_size is not None:
@@ -53,11 +70,25 @@ def index(
     no_segmentation: bool = typer.Option(
         False, "--no-segmentation", help="Skip building cell boundaries from segmentation masks."
     ),
+    nucleus_pattern: str | None = NucleusPatternOption,
+    membrane_pattern: str | None = MembranePatternOption,
 ) -> None:
     """Build or refresh the on-disk cache without opening the viewer."""
     configure_logging()
     try:
-        dataset = MerfishDataset.open(experiment)
+        config = load_config(
+            dataset_root=experiment,
+            cache_dir=cache_dir,
+            cli_overrides=_cli_overrides(
+                tile_size_um=tile_size_um,
+                image_chunk_size=image_chunk_size,
+                overlap_mode=overlap_mode,
+                fov_crop_px=fov_crop_px,
+                nucleus_pattern=nucleus_pattern,
+                membrane_pattern=membrane_pattern,
+            ),
+        )
+        dataset = MerfishDataset.open(experiment, channel_patterns=config.channel_patterns())
         report = dataset.validate()
         for issue in report.issues:
             typer.echo(f"[{issue.level}] {issue.message}")
@@ -65,13 +96,6 @@ def index(
             typer.echo("Dataset failed validation; aborting.", err=True)
             raise typer.Exit(code=1)
 
-        config = load_config(
-            dataset_root=experiment,
-            cache_dir=cache_dir,
-            cli_overrides=_cli_overrides(
-                tile_size_um=tile_size_um, image_chunk_size=image_chunk_size, overlap_mode=overlap_mode, fov_crop_px=fov_crop_px
-            ),
-        )
         manifest = index_dataset(
             dataset,
             cache_dir=cache_dir,
@@ -97,11 +121,18 @@ def view(
     no_segmentation: bool = typer.Option(
         False, "--no-segmentation", help="Skip building cell boundaries from segmentation masks."
     ),
+    nucleus_pattern: str | None = NucleusPatternOption,
+    membrane_pattern: str | None = MembranePatternOption,
 ) -> None:
     """Validate, build any missing/stale cache, then open the interactive viewer."""
     configure_logging()
     try:
-        dataset = MerfishDataset.open(experiment)
+        config = load_config(
+            dataset_root=experiment,
+            cache_dir=cache_dir,
+            cli_overrides=_cli_overrides(nucleus_pattern=nucleus_pattern, membrane_pattern=membrane_pattern),
+        )
+        dataset = MerfishDataset.open(experiment, channel_patterns=config.channel_patterns())
         report = dataset.validate()
         for issue in report.issues:
             typer.echo(f"[{issue.level}] {issue.message}")
@@ -109,7 +140,6 @@ def view(
             typer.echo("Dataset failed validation; aborting.", err=True)
             raise typer.Exit(code=1)
 
-        config = load_config(dataset_root=experiment, cache_dir=cache_dir)
         index_dataset(dataset, cache_dir=cache_dir, config=config, build_segmentation=not no_segmentation)
 
         from .indexed_dataset import IndexedDataset
@@ -127,11 +157,17 @@ def view(
 def diagnose(
     experiment: Path = typer.Argument(..., exists=True, file_okay=False),
     json_out: Path | None = typer.Option(None, "--json", help="Also write the diagnosis as JSON."),
+    nucleus_pattern: str | None = NucleusPatternOption,
+    membrane_pattern: str | None = MembranePatternOption,
 ) -> None:
     """Print resolved coordinate-transform parameters and dataset structure."""
     configure_logging(level=30)  # WARNING; keep diagnose output focused on the report itself
     try:
-        dataset = MerfishDataset.open(experiment)
+        config = load_config(
+            dataset_root=experiment,
+            cli_overrides=_cli_overrides(nucleus_pattern=nucleus_pattern, membrane_pattern=membrane_pattern),
+        )
+        dataset = MerfishDataset.open(experiment, channel_patterns=config.channel_patterns())
         result = diagnose_dataset(dataset.descriptor)
     except MerfishViewerXPError as exc:
         typer.echo(str(exc), err=True)

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Image discovery falls back to `preprocessed_nuclear_images<fov>.tif` /
+  `preprocessed_membrane_images<fov>.tif` when no `raw_*` stacks are present
+  (raw still wins when both exist).
+- CLI: `--nucleus-pattern` / `--membrane-pattern` for `index`, `view` and
+  `diagnose`. The `nucleus_pattern` / `membrane_pattern` config keys were
+  previously never applied; they now reach discovery too. A pattern without
+  a `(?P<fov>...)` group is rejected with a clear error.
+- Single-codebook MERlin runs: an unsuffixed `ExportBarcodes/barcodes.csv`
+  is read as codebook CB0 when no `*Barcodes_CB<n>` folders exist.
 - Cell segmentation boundaries: `segmented_mask<fov>.tif` label masks under
   `CellPoseSegment/images` are turned into a multiscale boundary overlay
   (`segmentation.zarr/`, max-downsampled so thin lines survive zooming out),
