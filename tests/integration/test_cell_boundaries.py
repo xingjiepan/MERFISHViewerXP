@@ -27,10 +27,10 @@ def _mosaic_pixel(indexed: IndexedDataset, meta: dict, x_um: float, y_um: float)
     return round(row), round(col)
 
 
-@pytest.fixture
-def indexed_with_masks(tmp_path):
+@pytest.fixture(params=["tif", "zarr"])
+def indexed_with_masks(tmp_path, request):
     root = tmp_path / "experiment"
-    info = build_synthetic_dataset(root, with_masks=True)
+    info = build_synthetic_dataset(root, with_masks=True, image_format=request.param)
     cache_dir = root / "merfishviewerxp_cache"
     manifest = index_dataset(MerfishDataset.open(root), cache_dir=cache_dir, config=AppConfig())
     return IndexedDataset.open(cache_dir), manifest, info

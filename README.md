@@ -6,6 +6,9 @@ folder, builds a disposable multiscale cache, and displays nuclear/membrane
 imagery with decoded transcripts overlaid and filterable by gene, plus cell
 segmentation boundaries when CellPose masks are present.
 
+Per-FOV image stacks and segmentation masks under `CellPoseSegment/images`
+can be TIFF files or Zarr stores (see [Image formats](#image-formats)).
+
 The original MERlin output is never modified. See
 [`MERFISHViewerXP_SPEC.md`](MERFISHViewerXP_SPEC.md) for the full design
 specification this implementation follows.
@@ -46,6 +49,29 @@ Reopening an unchanged dataset reuses the cache; changes to `positions.csv`,
 `microscope_parameters.json`, codebooks, barcode exports, or segmentation
 masks selectively invalidate only the affected components.
 
+## Image formats
+
+Stain images and segmentation masks are discovered under
+`CellPoseSegment/images` by name, one stack per FOV:
+
+| Stack | Name |
+|---|---|
+| Nucleus stain | `raw_nuclear_images<fov>` (else `preprocessed_nuclear_images<fov>`) |
+| Membrane stain | `raw_membrane_images<fov>` (else `preprocessed_membrane_images<fov>`) |
+| Cell labels | `segmented_mask<fov>` |
+
+Each is either a TIFF file (`.tif` / `.tiff`) or a Zarr v2 directory store
+(`.zarr`) holding one `(z, y, x)` array at its root. Both are read the same
+way; if a stack exists in both formats the TIFF is used. A change to a Zarr
+store's array metadata or chunk files invalidates the cache like a changed
+TIFF does.
+
+Border rows and columns of a stain image that are zero in every z-plane are
+treated as padding rather than data (stacks that were shifted onto another
+imaging round's frame have such a border). Where a FOV's padding overlaps a
+neighboring FOV, the mosaic shows the neighbor's pixels instead of blending
+them with zeros.
+
 ## Image channel colors
 
 Each stain channel in the **Images** panel has a **Color** swatch next to its
@@ -57,7 +83,7 @@ saved in the cache's `settings.json` and restored next session.
 ## Cell segmentation boundaries
 
 If `CellPoseSegment/images` contains per-FOV label masks
-(`segmented_mask<fov>.tif`), indexing also builds a cell-boundary overlay:
+(`segmented_mask<fov>.tif` or `.zarr`), indexing also builds a cell-boundary overlay:
 the inner edge of every segmented cell, computed per z-plane and placed on
 the same global grid as the stain images, plus a full label mosaic for
 filling cell faces. Both store a dataset-wide cell id (the FOV's id offset

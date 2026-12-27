@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
+import zarr
+from fixtures.synthetic_dataset import FOV_POSITIONS, build_synthetic_dataset, write_stack
 from typer.testing import CliRunner
 
-from fixtures.synthetic_dataset import FOV_POSITIONS, build_synthetic_dataset
-from merfishviewerxp.adapters.merlin.images import discover_fov_images
+from merfishviewerxp.adapters.merlin.images import (
+    discover_fov_images,
+    discover_fov_masks,
+    read_image_shape_dtype,
+    read_image_stack,
+)
 from merfishviewerxp.cli import app
 from merfishviewerxp.errors import DatasetValidationError
 
@@ -60,6 +67,45 @@ def test_explicit_patterns_replace_the_defaults(tmp_path):
     found = discover_fov_images(tmp_path, {"nucleus": r"^dapi_(?P<fov>\d+)\.tif$"})
 
     assert found == {3: {"nucleus": tmp_path / "dapi_3.tif"}}
+
+
+def test_zarr_stores_are_discovered_like_tiffs(tmp_path):
+    stack = np.zeros((2, 4, 5), dtype=np.float32)
+    for stem in ("raw_nuclear_images7", "raw_membrane_images7", "segmented_mask7"):
+        write_stack(tmp_path, stem, stack, "zarr")
+    (tmp_path / "raw_nuclear_images8").mkdir()  # a plain directory is not an image stack
+
+    assert discover_fov_images(tmp_path) == {
+        7: {"nucleus": tmp_path / "raw_nuclear_images7.zarr", "membrane": tmp_path / "raw_membrane_images7.zarr"}
+    }
+    assert discover_fov_masks(tmp_path) == {7: tmp_path / "segmented_mask7.zarr"}
+
+
+def test_tiff_wins_when_a_stack_exists_in_both_formats(tmp_path):
+    stack = np.zeros((1, 4, 5), dtype=np.float32)
+    for stem in ("raw_nuclear_images0", "segmented_mask0"):
+        write_stack(tmp_path, stem, stack, "tif")
+        write_stack(tmp_path, stem, stack, "zarr")
+
+    assert discover_fov_images(tmp_path) == {0: {"nucleus": tmp_path / "raw_nuclear_images0.tif"}}
+    assert discover_fov_masks(tmp_path) == {0: tmp_path / "segmented_mask0.tif"}
+
+
+@pytest.mark.parametrize("image_format", ["tif", "zarr"])
+def test_stack_reads_back_identically_from_either_format(tmp_path, image_format):
+    stack = np.arange(2 * 4 * 5, dtype=np.float32).reshape(2, 4, 5)
+    path = write_stack(tmp_path, "raw_nuclear_images0", stack, image_format)
+
+    assert read_image_shape_dtype(path) == ((2, 4, 5), "float32")
+    np.testing.assert_array_equal(read_image_stack(path), stack)
+
+
+def test_zarr_group_is_rejected_with_a_clear_error(tmp_path):
+    path = tmp_path / "raw_nuclear_images0.zarr"
+    zarr.open_group(str(path), mode="w").zeros("0", shape=(1, 4, 5))
+
+    with pytest.raises(DatasetValidationError, match="Zarr group"):
+        read_image_shape_dtype(path)
 
 
 def test_no_match_lists_every_pattern_tried(tmp_path):

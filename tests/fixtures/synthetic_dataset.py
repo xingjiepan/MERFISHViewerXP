@@ -8,6 +8,9 @@ orientation (flip_horizontal=True) so the general transform path is actually
 exercised. Barcode local (x, y) are raw, pre-orientation pixel coordinates
 with no global_x/global_y columns, forcing the fallback
 local-pixel-to-world computation in `adapters.merlin.barcodes` to run.
+
+``image_format`` selects how the per-FOV stacks are stored: ``"tif"`` files or
+``"zarr"`` directory stores (one chunk per z-plane, like real exports).
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 import tifffile
+import zarr
 
 IMAGE_HEIGHT = 20
 IMAGE_WIDTH = 30
@@ -71,13 +75,23 @@ def _make_mask_stack() -> np.ndarray:
     return mask
 
 
-def write_synthetic_masks(root: Path) -> None:
+def write_stack(images_dir: Path, stem: str, arr: np.ndarray, image_format: str = "tif") -> Path:
+    path = images_dir / f"{stem}.{image_format}"
+    if image_format == "zarr":
+        store = zarr.open_array(str(path), mode="w", shape=arr.shape, chunks=(1, *arr.shape[1:]), dtype=arr.dtype)
+        store[...] = arr
+    else:
+        tifffile.imwrite(path, arr)
+    return path
+
+
+def write_synthetic_masks(root: Path, *, image_format: str = "tif") -> None:
     images_dir = root / "CellPoseSegment" / "images"
     for fov_id in FOV_POSITIONS:
-        tifffile.imwrite(images_dir / f"segmented_mask{fov_id}.tif", _make_mask_stack())
+        write_stack(images_dir, f"segmented_mask{fov_id}", _make_mask_stack(), image_format)
 
 
-def build_synthetic_dataset(root: Path, *, with_masks: bool = False) -> dict:
+def build_synthetic_dataset(root: Path, *, with_masks: bool = False, image_format: str = "tif") -> dict:
     """Create the dataset tree under `root`. Returns expected-world-coordinate info for assertions."""
     root.mkdir(parents=True, exist_ok=True)
     images_dir = root / "CellPoseSegment" / "images"
@@ -91,10 +105,10 @@ def build_synthetic_dataset(root: Path, *, with_masks: bool = False) -> dict:
     for fov_id in FOV_POSITIONS:
         nucleus = _make_marker_stack(fov_id)
         membrane = _make_marker_stack(fov_id) * 0.5
-        tifffile.imwrite(images_dir / f"raw_nuclear_images{fov_id}.tif", nucleus)
-        tifffile.imwrite(images_dir / f"raw_membrane_images{fov_id}.tif", membrane)
+        write_stack(images_dir, f"raw_nuclear_images{fov_id}", nucleus, image_format)
+        write_stack(images_dir, f"raw_membrane_images{fov_id}", membrane, image_format)
     if with_masks:
-        write_synthetic_masks(root)
+        write_synthetic_masks(root, image_format=image_format)
 
     (root / "codebook_0_synthetic.csv").write_text(CODEBOOK_0_CSV)
     (root / "codebook_1_synthetic.csv").write_text(CODEBOOK_1_CSV)

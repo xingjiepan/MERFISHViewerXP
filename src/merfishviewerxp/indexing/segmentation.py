@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import tifffile
 
+from ..adapters.merlin.images import read_image_stack
 from ..errors import DatasetValidationError
 from ..model.dataset import DatasetDescriptor
 from ..storage.zarr_store import create_array
@@ -80,9 +80,7 @@ def label_boundaries(labels: np.ndarray) -> np.ndarray:
 
 
 def _read_mask_labels(path: Path) -> np.ndarray:
-    mask = tifffile.imread(path)
-    if mask.ndim == 2:
-        mask = mask[None, :, :]
+    mask = read_image_stack(path)
     if np.issubdtype(mask.dtype, np.floating):
         # CellPose exports label ids as float32; round so float noise can't split a cell.
         mask = np.rint(mask).astype(np.int32)

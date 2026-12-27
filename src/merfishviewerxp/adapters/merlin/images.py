@@ -10,6 +10,11 @@ segmentation mask is a per-FOV cell label image, not a stain channel, so it
 is discovered separately (:func:`discover_fov_masks`) and never enters the
 intensity mosaic.
 
+Each stack is either a TIFF file or a Zarr directory store with the same
+stem (``raw_nuclear_images<fov>.zarr`` ...) holding one (z, y, x) array at
+its root. :func:`read_image_stack` and :func:`read_image_shape_dtype` hide
+the difference from the rest of the application.
+
 Whether the ``microscope_parameters.json`` flip/transpose flags must be
 reapplied to these already-exported per-FOV arrays is resolved empirically
 in :func:`resolve_image_orientation` by cross-checking against MERlin's own
@@ -20,13 +25,16 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import tifffile
+import zarr
 
 from ...errors import AmbiguousDiscoveryError, DatasetValidationError
 from ...model.fov import FOVDescriptor
@@ -39,18 +47,41 @@ logger = logging.getLogger(__name__)
 # holding both raw_* and preprocessed_* stacks keeps using raw_*.
 DEFAULT_CHANNEL_PATTERN_SETS: tuple[dict[str, str], ...] = (
     {
-        "nucleus": r"^raw_nuclear_images(?P<fov>\d+)\.tiff?$",
-        "membrane": r"^raw_membrane_images(?P<fov>\d+)\.tiff?$",
+        "nucleus": r"^raw_nuclear_images(?P<fov>\d+)\.(?:tiff?|zarr)$",
+        "membrane": r"^raw_membrane_images(?P<fov>\d+)\.(?:tiff?|zarr)$",
     },
     {
-        "nucleus": r"^preprocessed_nuclear_images(?P<fov>\d+)\.tiff?$",
-        "membrane": r"^preprocessed_membrane_images(?P<fov>\d+)\.tiff?$",
+        "nucleus": r"^preprocessed_nuclear_images(?P<fov>\d+)\.(?:tiff?|zarr)$",
+        "membrane": r"^preprocessed_membrane_images(?P<fov>\d+)\.(?:tiff?|zarr)$",
     },
 )
 
 DEFAULT_CHANNEL_PATTERNS: dict[str, str] = DEFAULT_CHANNEL_PATTERN_SETS[0]
 
-DEFAULT_MASK_PATTERN = r"^segmented_mask(?P<fov>\d+)\.tiff?$"
+DEFAULT_MASK_PATTERN = r"^segmented_mask(?P<fov>\d+)\.(?:tiff?|zarr)$"
+
+ZARR_SUFFIX = ".zarr"
+
+
+def is_zarr_store(path: Path) -> bool:
+    return path.suffix.lower() == ZARR_SUFFIX and path.is_dir()
+
+
+def _image_entries(images_dir: Path) -> list[Path]:
+    """Candidate image stacks under ``images_dir``: files, plus ``*.zarr`` directory stores."""
+    return [entry for entry in sorted(images_dir.iterdir()) if entry.is_file() or is_zarr_store(entry)]
+
+
+def _warn_duplicates(duplicates: list[tuple[Path, Path]]) -> None:
+    if duplicates:
+        kept, ignored = duplicates[0]
+        logger.warning(
+            "%d image stack(s) exist in more than one format; using the first by name "
+            "(e.g. %s over %s)",
+            len(duplicates),
+            kept.name,
+            ignored.name,
+        )
 
 
 def discover_fov_masks(images_dir: Path, mask_pattern: str | None = None) -> dict[int, Path]:
@@ -62,12 +93,17 @@ def discover_fov_masks(images_dir: Path, mask_pattern: str | None = None) -> dic
         return {}
     pattern = re.compile(mask_pattern or DEFAULT_MASK_PATTERN, re.IGNORECASE)
     result: dict[int, Path] = {}
-    for entry in sorted(images_dir.iterdir()):
-        if not entry.is_file():
-            continue
+    duplicates: list[tuple[Path, Path]] = []
+    for entry in _image_entries(images_dir):
         match = pattern.match(entry.name)
-        if match:
-            result[int(match.group("fov"))] = entry
+        if not match:
+            continue
+        fov_id = int(match.group("fov"))
+        if fov_id in result:
+            duplicates.append((result[fov_id], entry))
+        else:
+            result[fov_id] = entry
+    _warn_duplicates(duplicates)
     if result:
         logger.info("Discovered segmentation masks for %d FOVs under %s", len(result), images_dir)
     return result
@@ -84,7 +120,7 @@ def discover_fov_images(
         )
 
     pattern_sets = (channel_patterns,) if channel_patterns else DEFAULT_CHANNEL_PATTERN_SETS
-    entries = [entry for entry in sorted(images_dir.iterdir()) if entry.is_file()]
+    entries = _image_entries(images_dir)
     tried: list[dict[str, str]] = []
     for pattern_set in pattern_sets:
         result = _match_channel_images(images_dir, entries, pattern_set)
@@ -115,6 +151,7 @@ def _match_channel_images(
 
     result: dict[int, dict[str, Path]] = {}
     ambiguous: list[str] = []
+    duplicates: list[tuple[Path, Path]] = []
     for entry in entries:
         hits = []
         for channel_id, pattern in patterns.items():
@@ -126,7 +163,11 @@ def _match_channel_images(
             continue
         if len(hits) == 1:
             channel_id, fov_id = hits[0]
-            result.setdefault(fov_id, {})[channel_id] = entry
+            fov_paths = result.setdefault(fov_id, {})
+            if channel_id in fov_paths:
+                duplicates.append((fov_paths[channel_id], entry))
+            else:
+                fov_paths[channel_id] = entry
 
     if ambiguous:
         raise AmbiguousDiscoveryError(
@@ -135,14 +176,60 @@ def _match_channel_images(
             suggestion="These files matched more than one channel pattern. Provide explicit "
             "--nucleus-pattern/--membrane-pattern overrides to disambiguate.",
         )
+    _warn_duplicates(duplicates)
     return result
 
 
+def _open_zarr_stack(path: Path) -> zarr.Array:
+    try:
+        node = zarr.open(str(path), mode="r")
+    except Exception as exc:
+        raise DatasetValidationError(f"Could not open {path} as a Zarr store: {exc}") from exc
+    if not isinstance(node, zarr.Array):
+        raise DatasetValidationError(
+            f"{path} is a Zarr group, not an array.\n"
+            "MERFISHViewerXP expects each per-FOV Zarr store to hold a single (z, y, x) array at its root."
+        )
+    return node
+
+
+def read_image_stack(path: Path) -> np.ndarray:
+    """Read one per-FOV stack (TIFF file or Zarr store) as a (z, y, x) array in its stored dtype."""
+    arr = _open_zarr_stack(path)[...] if is_zarr_store(path) else tifffile.imread(path)
+    if arr.ndim == 2:
+        arr = arr[None, :, :]
+    return arr
+
+
+def stack_size_and_mtime_ns(path: Path) -> tuple[int, int]:
+    """``(size, mtime_ns)`` of one per-FOV stack, for cache fingerprinting.
+
+    A Zarr store is a directory whose own stat barely reflects its content, so
+    it is summarized by its top-level entries (array metadata and chunks): their
+    total size and latest modification time.
+    """
+    stat = path.stat()
+    if not is_zarr_store(path):
+        return stat.st_size, int(stat.st_mtime_ns)
+    size, mtime_ns = 0, int(stat.st_mtime_ns)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            entry_stat = entry.stat()
+            size += entry_stat.st_size
+            mtime_ns = max(mtime_ns, int(entry_stat.st_mtime_ns))
+    return size, mtime_ns
+
+
 def read_image_shape_dtype(path: Path) -> tuple[tuple[int, int, int], str]:
-    with tifffile.TiffFile(path) as tf:
-        series = tf.series[0]
-        shape = tuple(series.shape)
-        dtype = str(series.dtype)
+    if is_zarr_store(path):
+        arr = _open_zarr_stack(path)
+        shape = tuple(arr.shape)
+        dtype = str(arr.dtype)
+    else:
+        with tifffile.TiffFile(path) as tf:
+            series = tf.series[0]
+            shape = tuple(series.shape)
+            dtype = str(series.dtype)
     if len(shape) == 2:
         shape = (1, shape[0], shape[1])
     elif len(shape) != 3:

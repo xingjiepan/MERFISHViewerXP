@@ -19,10 +19,10 @@ from merfishviewerxp.model.transforms import world_um_to_local_pixel
 TOLERANCE_UM = 1e-6
 
 
-@pytest.fixture
-def synthetic_root(tmp_path):
+@pytest.fixture(params=["tif", "zarr"])
+def synthetic_root(tmp_path, request):
     root = tmp_path / "experiment"
-    info = build_synthetic_dataset(root)
+    info = build_synthetic_dataset(root, image_format=request.param)
     return root, info
 
 

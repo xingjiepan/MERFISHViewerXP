@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from .. import __version__
+from ..adapters.merlin.images import stack_size_and_mtime_ns
 from ..model.dataset import DatasetDescriptor
 from .segmentation import SEGMENTATION_FORMAT_VERSION
 
@@ -56,10 +57,10 @@ def compute_image_inventory_hash(dataset: DatasetDescriptor) -> tuple[str, int]:
     for fov in dataset.fovs:
         for channel_id, path in sorted(fov.image_paths.items()):
             try:
-                stat = path.stat()
+                size, mtime_ns = stack_size_and_mtime_ns(path)
             except FileNotFoundError:
                 continue
-            entries.append(f"{fov.fov_id}:{channel_id}:{path.name}:{stat.st_size}:{int(stat.st_mtime_ns)}")
+            entries.append(f"{fov.fov_id}:{channel_id}:{path.name}:{size}:{mtime_ns}")
     entries.sort()
     digest = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
     return digest, len(entries)
@@ -71,10 +72,10 @@ def compute_mask_inventory_hash(dataset: DatasetDescriptor) -> tuple[str, int]:
         if fov.mask_path is None:
             continue
         try:
-            stat = fov.mask_path.stat()
+            size, mtime_ns = stack_size_and_mtime_ns(fov.mask_path)
         except FileNotFoundError:
             continue
-        entries.append(f"{fov.fov_id}:{fov.mask_path.name}:{stat.st_size}:{int(stat.st_mtime_ns)}")
+        entries.append(f"{fov.fov_id}:{fov.mask_path.name}:{size}:{mtime_ns}")
     if not entries:
         return "", 0
     entries.sort()

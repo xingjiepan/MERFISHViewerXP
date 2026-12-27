@@ -163,7 +163,7 @@ class IndexedDataset:
         if not self.has_cell_boundaries():
             raise MerfishViewerXPError(
                 f"No cell-boundary cache under {self.cache.segmentation_dir}.\n"
-                "Segmentation masks (CellPoseSegment/images/segmented_mask<fov>.tif) were not found "
+                "Segmentation masks (CellPoseSegment/images/segmented_mask<fov>.tif or .zarr) were not found "
                 "or not indexed; run `merfishviewerxp index <experiment>`."
             )
         return _open_pyramid_levels(self.cache.segmentation_dir / BOUNDARY_ARRAY_NAME)

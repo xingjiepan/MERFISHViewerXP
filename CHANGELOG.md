@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Zarr FOV images: per-FOV stain stacks and segmentation masks under
+  `CellPoseSegment/images` can be Zarr v2 directory stores
+  (`raw_nuclear_images<fov>.zarr`, `raw_membrane_images<fov>.zarr`,
+  `segmented_mask<fov>.zarr`, one `(z, y, x)` array at the store root) as
+  well as TIFF files. Cache fingerprints cover a store's metadata and chunk
+  files. Caches of TIFF datasets stay valid.
+- Mosaic: all-zero border rows/columns of a FOV image (padding left by
+  shifting a stack onto another round's frame) no longer take part in overlap
+  blending, which had drawn a half-brightness stripe along FOV seams.
 - Image discovery falls back to `preprocessed_nuclear_images<fov>.tif` /
   `preprocessed_membrane_images<fov>.tif` when no `raw_*` stacks are present
   (raw still wins when both exist).

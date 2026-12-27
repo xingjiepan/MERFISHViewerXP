@@ -1,3 +1,5 @@
+import os
+
 from fixtures.synthetic_dataset import build_synthetic_dataset, write_synthetic_masks
 
 from merfishviewerxp.adapters.merlin.dataset import MerlinDatasetAdapter
@@ -107,6 +109,24 @@ def test_changed_mask_rebuilds_only_segmentation(tmp_path):
 
     mask_path = root / "CellPoseSegment" / "images" / "segmented_mask0.tif"
     mask_path.write_bytes(mask_path.read_bytes() + b"\0")
+    decision = decide_invalidation(manifest, compute_source_fingerprint(_discover(root)))
+    assert decision.rebuild_segmentation
+    assert not (decision.rebuild_images or decision.rebuild_spots or decision.rebuild_genes)
+
+
+def test_rewritten_zarr_mask_chunk_rebuilds_only_segmentation(tmp_path):
+    """A Zarr store's content lives in files below it, which its own directory stat doesn't reflect."""
+    root = tmp_path / "exp"
+    build_synthetic_dataset(root, with_masks=True, image_format="zarr")
+    manifest = build_manifest(_discover(root), indexing_config={}, now_iso="t", components_built=ALL_BUILT)
+    assert not decide_invalidation(manifest, compute_source_fingerprint(_discover(root))).rebuild_anything
+
+    mask_dir = root / "CellPoseSegment" / "images" / "segmented_mask0.zarr"
+    directory_stat = mask_dir.stat()
+    chunk = mask_dir / "0.0.0"
+    chunk.write_bytes(chunk.read_bytes() + b"\0")  # in place: the directory itself is unchanged
+    os.utime(mask_dir, ns=(directory_stat.st_atime_ns, directory_stat.st_mtime_ns))
+
     decision = decide_invalidation(manifest, compute_source_fingerprint(_discover(root)))
     assert decision.rebuild_segmentation
     assert not (decision.rebuild_images or decision.rebuild_spots or decision.rebuild_genes)

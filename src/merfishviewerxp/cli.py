@@ -20,7 +20,7 @@ app = typer.Typer(add_completion=False, help="Interactive viewer for MERlin MERF
 
 _PATTERN_HELP = (
     "Regex for {channel} image filenames under CellPoseSegment/images, with a (?P<fov>\\d+) group. "
-    "Default: raw_{stem}_images<fov>.tif, else preprocessed_{stem}_images<fov>.tif."
+    "Default: raw_{stem}_images<fov>.tif or .zarr, else preprocessed_{stem}_images<fov>.tif or .zarr."
 )
 NucleusPatternOption = typer.Option(
     None, "--nucleus-pattern", help=_PATTERN_HELP.format(channel="nucleus", stem="nuclear")
